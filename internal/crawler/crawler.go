@@ -2,12 +2,18 @@ package crawler
 
 import (
 	"bytes"
+	"crypto/sha1"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/PuerkitoBio/goquery"
 	readability "github.com/go-shiori/go-readability"
@@ -21,7 +27,9 @@ type Options struct {
 	ContentSelector string
 	AllowPathPrefix string
 	Concurrency     int
-	Verbose         bool
+
+	Delay   time.Duration
+	Verbose bool
 }
 
 func Run(opts Options) error {
@@ -45,9 +53,13 @@ func Run(opts Options) error {
 		colly.AllowedDomains(startURL.Hostname()),
 		colly.Async(true),
 	)
+	var scheduled sync.Map
+	var fetched sync.Map
+
 	if err := c.Limit(&colly.LimitRule{
 		DomainGlob:  "*",
 		Parallelism: opts.Concurrency,
+		Delay:       opts.Delay,
 	}); err != nil {
 		return fmt.Errorf("set concurrency limit failed: %w", err)
 	}
@@ -75,7 +87,17 @@ func Run(opts Options) error {
 		if !isAllowedURL(startURL, target, allowPrefix) {
 			return
 		}
-		if err := e.Request.Visit(target.String()); err != nil && !strings.Contains(err.Error(), "already visited") {
+		canonical, err := canonicalizeURL(target)
+		if err != nil {
+			if opts.Verbose {
+				log.Printf("skip uncanonicalizable link %q: %v", target.String(), err)
+			}
+			return
+		}
+		if _, exists := scheduled.LoadOrStore(canonical, struct{}{}); exists {
+			return
+		}
+		if err := e.Request.Visit(canonical); err != nil && !strings.Contains(err.Error(), "already visited") {
 			log.Printf("visit failed for %s: %v", target.String(), err)
 		}
 	})
@@ -91,8 +113,21 @@ func Run(opts Options) error {
 			}
 			return
 		}
+		canonical, err := canonicalizeURL(r.Request.URL)
+		if err != nil {
+			log.Printf("canonicalize failed for %s: %v", r.Request.URL.String(), err)
+			return
+		}
+		if _, exists := fetched.LoadOrStore(canonical, struct{}{}); exists {
+			return
+		}
+		canonicalURL, err := url.Parse(canonical)
+		if err != nil {
+			log.Printf("parse canonical URL failed for %s: %v", canonical, err)
+			return
+		}
 
-		title, content, err := extractContent(r.Body, r.Request.URL, opts.ContentSelector)
+		title, content, err := extractContent(r.Body, canonicalURL, opts.ContentSelector)
 		if err != nil {
 			log.Printf("extract failed for %s: %v", r.Request.URL.String(), err)
 			return
@@ -104,7 +139,7 @@ func Run(opts Options) error {
 			return
 		}
 
-		outPath := pathFromURL(opts.OutputDir, r.Request.URL)
+		outPath := pathFromURL(opts.OutputDir, canonicalURL)
 		if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
 			log.Printf("mkdir failed for %s: %v", outPath, err)
 			return
@@ -130,7 +165,12 @@ func Run(opts Options) error {
 		log.Printf("request failed: %v", err)
 	})
 
-	if err := c.Visit(startURL.String()); err != nil {
+	startCanonical, err := canonicalizeURL(startURL)
+	if err != nil {
+		return fmt.Errorf("canonicalize start URL failed: %w", err)
+	}
+	scheduled.Store(startCanonical, struct{}{})
+	if err := c.Visit(startCanonical); err != nil {
 		return fmt.Errorf("start crawl failed: %w", err)
 	}
 	c.Wait()
@@ -191,14 +231,15 @@ func pathFromURL(outputDir string, u *url.URL) string {
 	if cleanPath == "." {
 		cleanPath = ""
 	}
+	suffix := querySuffix(u.RawQuery)
 
 	if strings.HasSuffix(u.Path, "/") || cleanPath == "" {
 		if cleanPath == "" {
-			return filepath.Join(outputDir, "index.md")
+			return filepath.Join(outputDir, "index"+suffix+".md")
 		}
-		return filepath.Join(outputDir, cleanPath, "index.md")
+		return filepath.Join(outputDir, cleanPath, "index"+suffix+".md")
 	}
-	return filepath.Join(outputDir, cleanPath+".md")
+	return filepath.Join(outputDir, cleanPath+suffix+".md")
 }
 
 func buildMarkdown(title, pageURL, content string) string {
@@ -212,4 +253,78 @@ func buildMarkdown(title, pageURL, content string) string {
 	sb.WriteString(strings.TrimSpace(content))
 	sb.WriteString("\n")
 	return sb.String()
+}
+
+func canonicalizeURL(u *url.URL) (string, error) {
+	if u == nil {
+		return "", fmt.Errorf("url is nil")
+	}
+	c := *u
+	if c.Scheme == "" || c.Host == "" {
+		return "", fmt.Errorf("url must include scheme and host")
+	}
+
+	c.Fragment = ""
+	c.Host = normalizeHost(c.Scheme, c.Hostname(), c.Port())
+	c.Path = normalizePath(c.Path)
+	c.RawPath = ""
+
+	q := c.Query()
+	for key := range q {
+		lower := strings.ToLower(key)
+		if shouldDropQueryKey(lower) {
+			q.Del(key)
+			continue
+		}
+		values := q[key]
+		sort.Strings(values)
+		q[key] = values
+	}
+	c.RawQuery = q.Encode()
+	return c.String(), nil
+}
+
+func normalizeHost(scheme, host, port string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if port == "" {
+		return host
+	}
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		return host
+	}
+	return host + ":" + port
+}
+
+func normalizePath(rawPath string) string {
+	if rawPath == "" {
+		return "/"
+	}
+	cleaned := path.Clean(rawPath)
+	if !strings.HasPrefix(cleaned, "/") {
+		cleaned = "/" + cleaned
+	}
+	if cleaned != "/" {
+		cleaned = strings.TrimSuffix(cleaned, "/")
+	}
+	return cleaned
+}
+
+func shouldDropQueryKey(lowerKey string) bool {
+	if strings.HasPrefix(lowerKey, "utm_") {
+		return true
+	}
+	switch lowerKey {
+	case "spm", "fbclid", "gclid":
+		return true
+	default:
+		return false
+	}
+}
+
+func querySuffix(rawQuery string) string {
+	if rawQuery == "" {
+		return ""
+	}
+	sum := sha1.Sum([]byte(rawQuery))
+	return "_q_" + hex.EncodeToString(sum[:4])
 }
