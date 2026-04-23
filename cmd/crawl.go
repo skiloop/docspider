@@ -26,6 +26,7 @@ func init() {
 	crawlCmd.Flags().StringVarP(&crawlOptions.ContentSelector, "content-selector", "c", "", "Optional CSS selector for main content")
 	crawlCmd.Flags().StringVarP(&crawlOptions.AllowPathPrefix, "allow-path-prefix", "p", "", "Optional allowed path prefix under the same host")
 	crawlCmd.Flags().IntVarP(&crawlOptions.Concurrency, "concurrency", "n", 4, "Maximum number of concurrent requests")
+	crawlCmd.Flags().DurationVarP(&crawlOptions.Delay, "delay", "d", 0, "Delay between requests (e.g. 200ms, 1s)")
 	crawlCmd.Flags().BoolVarP(&crawlOptions.Verbose, "verbose", "v", true, "Enable verbose crawling logs")
 
 	rootCmd.AddCommand(crawlCmd)

@@ -43,6 +43,9 @@ func Run(opts Options) error {
 	if opts.Concurrency <= 0 {
 		return fmt.Errorf("invalid --concurrency: must be greater than 0")
 	}
+	if opts.Delay < 0 {
+		return fmt.Errorf("invalid --delay: must be greater than or equal to 0")
+	}
 
 	allowPrefix := normalizePrefix(opts.AllowPathPrefix)
 	if err := os.MkdirAll(opts.OutputDir, 0o755); err != nil {
